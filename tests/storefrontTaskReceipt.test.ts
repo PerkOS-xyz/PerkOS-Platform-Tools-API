@@ -95,7 +95,7 @@ describe("storefront task receipt", () => {
     } }), { status: 200 })));
     const result = await createStorefront.run({
       args: {
-        name: "Surf Shop", vertical: "retail", description: "", checkoutMode: "test",
+        name: "Surf Shop", vertical: "retail", description: "",
         items: [{ name: "Board wax", price: 5, description: "Keeps your feet on the board all day." }],
         taskContext: { projectId: "p1", taskId: "t1", claimToken },
       },
