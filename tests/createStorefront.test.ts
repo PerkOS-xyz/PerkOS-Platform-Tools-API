@@ -59,9 +59,9 @@ describe("createStorefront helpers", () => {
     expect(resolvePaymentNetwork({ paymentNetwork: "base" }, SOLANA)).toBe("base");
   });
 
-  it("publishes with USDC on Solana to the given wallet", () => {
+  it("prepares the store for its owner and leaves publishing to them", () => {
     const body = buildStorefrontRequest({ ...args, payoutWallet: undefined }, EVM, EVM);
-    expect(body.publish).toBe(true);
+    expect(body).not.toHaveProperty("publish");
     expect(body.ownerUserId).toBe(`perkos:${EVM}`);
     expect(body.vertical).toBe("food");
     expect(body.updateExisting).toBe(true);
@@ -86,18 +86,18 @@ describe("createStorefront.run", () => {
 
   it("allows test checkout without a payout wallet", async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ store: {
-      name: args.name, status: "published", storeUrl: "https://store.test", catalogUrl: "https://store.test/catalog", tenantId: "store-1",
+      name: args.name, status: "draft", storeUrl: "https://store.test", adminUrl: "https://store.test/admin", catalogUrl: "https://store.test/catalog", tenantId: "store-1",
     } }), { status: 201, headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
     const result = await createStorefront.run({ args: { ...args, solanaWallet: undefined }, ctx: ctx(EVM) });
-    expect(result).toMatchObject({ ok: true, data: { checkoutMode: "test", payments: "USDC checkout in test mode" } });
+    expect(result).toMatchObject({ ok: true, data: { status: "draft", paymentNetwork: "base" } });
     const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(JSON.parse(String(init.body))).toMatchObject({ checkoutMode: "test", paymentMethods: [{ recipient: "" }] });
   });
 
   it("uses Solana test checkout by default for a Solana owner", async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ store: {
-      name: args.name, status: "published", storeUrl: "https://store.test", catalogUrl: "https://store.test/catalog", tenantId: "store-1",
+      name: args.name, status: "draft", storeUrl: "https://store.test", adminUrl: "https://store.test/admin", catalogUrl: "https://store.test/catalog", tenantId: "store-1",
     } }), { status: 201, headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
     const result = await createStorefront.run({ args: { ...args, paymentNetwork: undefined }, ctx: ctx(SOLANA) });
@@ -106,14 +106,16 @@ describe("createStorefront.run", () => {
     expect(JSON.parse(String(init.body))).toMatchObject({ paymentMethods: [{ network: "solana", asset: "USDC" }] });
   });
 
-  it("returns the published store link from AgentWired", async () => {
+  it("returns the store link and what is left for the owner", async () => {
     const fetchMock = vi.fn(async () =>
       new Response(
         JSON.stringify({
           store: {
             name: "Harbor & Pine Coffee",
-            status: "published",
+            status: "draft",
             storeUrl: "https://harbor-pine-coffee-abc123.agentwired.test",
+            adminUrl: "https://agentwired.test/t/harbor-pine-coffee-abc123/admin",
+            pendingChanges: false,
             catalogUrl: "https://harbor-pine-coffee-abc123.agentwired.test/catalog",
             tenantId: "harbor-pine-coffee-abc123",
           },
@@ -125,11 +127,34 @@ describe("createStorefront.run", () => {
     const result = await createStorefront.run({ args: { ...args, solanaWallet: undefined }, ctx: ctx(SOLANA) });
     expect(result).toMatchObject({
       ok: true,
-      data: { status: "published", storeUrl: "https://harbor-pine-coffee-abc123.agentwired.test", recipient: "" },
+      data: {
+        status: "draft",
+        storeUrl: "https://harbor-pine-coffee-abc123.agentwired.test",
+        adminUrl: "https://agentwired.test/t/harbor-pine-coffee-abc123/admin",
+        nextStep: expect.stringMatching(/still private: the owner reviews it.*publishes it at https:\/\/agentwired\.test\/t\/harbor-pine-coffee-abc123\/admin/),
+      },
     });
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://agentwired.test/api/integrations/perkos/stores");
     expect((init.headers as Record<string, string>).authorization).toBe("Bearer service-token-for-tests");
+  });
+
+  it("tells changes waiting in a public store apart from a new store", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ store: {
+      name: args.name, status: "published", storeUrl: "https://store.test", adminUrl: "https://store.test/admin", catalogUrl: "https://store.test/catalog", tenantId: "store-1", pendingChanges: true,
+    } }), { status: 200 })));
+    const result = await createStorefront.run({ args, ctx: ctx(EVM) });
+    expect(result).toMatchObject({ ok: true, data: { status: "published", pendingChanges: true, nextStep: expect.stringContaining("these changes are waiting") } });
+  });
+
+  it("does not repeat the requested wallet or checkout mode as if they were set", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ store: {
+      name: args.name, status: "draft", storeUrl: "https://store.test", adminUrl: "https://store.test/admin", catalogUrl: "https://store.test/catalog", tenantId: "store-1",
+    } }), { status: 201 })));
+    const result = await createStorefront.run({ args: { ...args, checkoutMode: "live", payoutWallet: EVM }, ctx: ctx(EVM) });
+    expect(result).toMatchObject({ ok: true });
+    expect(JSON.stringify(result)).not.toContain(EVM);
+    expect(JSON.stringify(result)).not.toContain("live");
   });
 
   it("keeps assignment context out of the AgentWired request", () => {

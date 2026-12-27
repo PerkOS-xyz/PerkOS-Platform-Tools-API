@@ -1,12 +1,12 @@
 /**
  * createStorefront(name, vertical, description, items, checkoutMode?, paymentNetwork?, payoutWallet?)
- *   → {name, status, storeUrl, catalogUrl, tenantId, payments, recipient}
+ *   → {name, status, nextStep, storeUrl, adminUrl, catalogUrl, tenantId, pendingChanges, payments}
  *
- * Builds and publishes an AgentWired storefront for the calling wallet's
- * business. Live USDC payments go straight to the owner's wallet; PerkOS
- * never holds them. The store is keyed to the wallet and the
- * business name, so asking twice returns the same store instead of a second
- * one.
+ * Prepares an AgentWired storefront for the calling wallet's business. The
+ * owner reviews it there, confirms the payment wallet and publishes it. USDC
+ * payments go straight to the owner's wallet; PerkOS never holds them. The
+ * store is keyed to the wallet and the business name, so asking twice returns
+ * the same store instead of a second one.
  */
 
 import { z } from "zod";
@@ -99,7 +99,6 @@ export function buildStorefrontRequest(args: Input, wallet: string, recipient: s
     ],
     checkoutMode: args.checkoutMode,
     updateExisting: true,
-    publish: true,
   };
 }
 
@@ -108,8 +107,12 @@ type StoreResponse = {
     name: string;
     status: string;
     storeUrl: string;
+    /** Where the owner reviews and publishes the store. */
+    adminUrl: string;
     catalogUrl: string;
     tenantId: string;
+    /** The store is already public, and these changes wait for its owner. */
+    pendingChanges?: boolean;
     imageCoverage?: {
       assigned: number;
       total: number;
@@ -122,9 +125,8 @@ type StoreResponse = {
 type StorefrontTaskReceipt = {
   tenantId: string;
   storeUrl: string;
-  catalogUrl: string;
-  checkoutMode: "test" | "live";
-  paymentNetwork: "base" | "solana";
+  adminUrl: string;
+  pendingChanges?: boolean;
   imageCoverage?: {
     assigned: number;
     total: number;
@@ -134,11 +136,19 @@ type StorefrontTaskReceipt = {
 
 export type TaskReceiptResult = "applied" | "already-terminal" | "mismatch";
 
+/** Only the owner makes a store, or a change to it, public. Say what is left for them to do. */
+export function ownerNextStep(store: Pick<StorefrontTaskReceipt, "adminUrl" | "pendingChanges">): string {
+  const where = `at ${store.adminUrl}, signed in with the wallet they use in PerkOS.`;
+  return store.pendingChanges
+    ? `The store is public and these changes are waiting: the owner reviews and publishes them ${where}`
+    : `The store is ready but still private: the owner reviews it, confirms the payment wallet and publishes it ${where}`;
+}
+
 export function storefrontReceiptResult(store: StorefrontTaskReceipt): string {
   const coverage = store.imageCoverage
-    ? ` Images assigned: ${store.imageCoverage.assigned}/${store.imageCoverage.total}; owner review ${store.imageCoverage.requiresOwnerReview ? "required" : "not required"}.`
+    ? ` Images assigned: ${store.imageCoverage.assigned}/${store.imageCoverage.total}; image review ${store.imageCoverage.requiresOwnerReview ? "required" : "not required"}.`
     : "";
-  return `Storefront published: ${store.storeUrl}. Catalog: ${store.catalogUrl}. Checkout: ${store.checkoutMode} mode on ${store.paymentNetwork}.${coverage}`;
+  return `Store: ${store.storeUrl}. ${ownerNextStep(store)}${coverage}`;
 }
 
 /**
@@ -206,7 +216,6 @@ export async function reconcileStorefrontTask(
           tool: "createStorefront",
           tenantId: receipt.tenantId,
           storeUrl: receipt.storeUrl,
-          checkoutMode: receipt.checkoutMode,
           recordedAtMs: Date.now(),
         },
         lastWorkerUpdateAt: FieldValue.serverTimestamp(),
@@ -238,7 +247,7 @@ export const createStorefront: Tool<typeof InputSchema> = {
   kind: "action",
   role: "user",
   description:
-    "Build and publish a storefront website for the owner's business on AgentWired. Start with checkoutMode test so the owner can review the real store and checkout without funds or a payout wallet. When working an assigned PerkOS task, copy projectId, taskId, and claimToken from the assignment into taskContext so the verified store receipt completes the task even if the runtime reply is lost. Returns the live store link to share with the owner.",
+    "Prepare a storefront website for the owner's business on AgentWired. A new store stays private until its owner publishes it, so never say it is live. Keep checkoutMode test: the owner confirms the payment wallet and turns on real payments in AgentWired. When working an assigned PerkOS task, copy projectId, taskId, and claimToken from the assignment into taskContext so the verified store receipt completes the task even if the runtime reply is lost. Returns the store link and the next step for the owner: share both.",
   input: InputSchema,
   async run({ args, ctx }) {
     const token = config.AGENTWIRED_SERVICE_TOKEN;
@@ -305,15 +314,14 @@ export const createStorefront: Tool<typeof InputSchema> = {
           receipt: {
             tenantId: store.tenantId,
             storeUrl: store.storeUrl,
-            catalogUrl: store.catalogUrl,
-            checkoutMode: args.checkoutMode,
-            paymentNetwork,
+            adminUrl: store.adminUrl,
+            pendingChanges: store.pendingChanges,
             imageCoverage: store.imageCoverage,
           },
         });
       } catch {
         // The business effect succeeded, so never return a failure that would
-        // encourage another publish. The agent can still call updateTaskStatus.
+        // encourage another attempt. The agent can still call updateTaskStatus.
         taskReconciliation = "deferred";
       }
     }
@@ -322,13 +330,14 @@ export const createStorefront: Tool<typeof InputSchema> = {
       data: {
         name: store.name,
         status: store.status,
+        nextStep: ownerNextStep(store),
         storeUrl: store.storeUrl,
+        adminUrl: store.adminUrl,
         catalogUrl: store.catalogUrl,
         tenantId: store.tenantId,
-        payments: args.checkoutMode === "test" ? "USDC checkout in test mode" : `USDC on ${paymentNetwork}`,
-        checkoutMode: args.checkoutMode,
+        pendingChanges: store.pendingChanges,
+        payments: `USDC on ${paymentNetwork}. The owner sets the wallet and turns on real payments in AgentWired.`,
         paymentNetwork,
-        recipient,
         imageCoverage: store.imageCoverage,
         taskReconciliation,
       },

@@ -48,8 +48,8 @@ export const tools: AnyTool[] = [
   upsertPlanTask as unknown as AnyTool,
   proposePlan as unknown as AnyTool,
   postDocMessage as unknown as AnyTool,
-  // Storefronts — a teammate builds and publishes the owner's business site
-  // on AgentWired, paid in USDC on Solana straight to the owner's wallet.
+  // Storefronts — a teammate prepares the owner's business site on AgentWired;
+  // the owner publishes it and is paid in USDC straight to their wallet.
   createStorefront as unknown as AnyTool,
 ];
 
