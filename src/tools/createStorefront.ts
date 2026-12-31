@@ -1,12 +1,12 @@
 /**
- * createStorefront(name, vertical, description, items, checkoutMode?, paymentNetwork?, payoutWallet?)
- *   → {name, status, storeUrl, catalogUrl, tenantId, payments, recipient}
+ * createStorefront(name, vertical, description, items, paymentNetwork?, taskContext?)
+ *   → {name, status, nextStep, storeUrl, adminUrl, catalogUrl, tenantId, pendingChanges, payments}
  *
- * Builds and publishes an AgentWired storefront for the calling wallet's
- * business. Live USDC payments go straight to the owner's wallet; PerkOS
- * never holds them. The store is keyed to the wallet and the
- * business name, so asking twice returns the same store instead of a second
- * one.
+ * Prepares an AgentWired storefront for the calling wallet's business. The
+ * owner reviews it there, confirms the payment wallet and publishes it. USDC
+ * payments go straight to the owner's wallet; PerkOS never holds them. The
+ * store is keyed to the wallet and the business name, so asking twice returns
+ * the same store instead of a second one.
  */
 
 import { z } from "zod";
@@ -19,14 +19,9 @@ import { db } from "../firestore.js";
 import type { Tool } from "./types.js";
 
 const SOLANA_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-const EVM_ADDRESS = /^0x[a-fA-F0-9]{40}$/;
 
 export function looksLikeSolanaAddress(value: string): boolean {
   return SOLANA_ADDRESS.test(value);
-}
-
-export function looksLikeEvmAddress(value: string): boolean {
-  return EVM_ADDRESS.test(value);
 }
 
 /** Stable per owner and business name, so a retry reuses the same store. */
@@ -63,11 +58,7 @@ const InputSchema = z.object({
   vertical: z.string().trim().min(2).max(40).default("other"),
   description: z.string().trim().max(1000).default(""),
   items: z.array(ItemSchema).min(1).max(20),
-  checkoutMode: z.enum(["test", "live"]).default("test"),
   paymentNetwork: z.enum(["base", "solana"]).optional(),
-  payoutWallet: z.string().trim().optional(),
-  /** @deprecated Use payoutWallet with paymentNetwork. */
-  solanaWallet: z.string().trim().optional(),
   /** Assignment context copied from the PerkOS wake prompt. */
   taskContext: TaskContextSchema.optional(),
 });
@@ -78,7 +69,7 @@ export function resolvePaymentNetwork(input: Pick<Input, "paymentNetwork">, wall
   return input.paymentNetwork ?? (looksLikeSolanaAddress(wallet) ? "solana" : "base");
 }
 
-export function buildStorefrontRequest(args: Input, wallet: string, recipient: string) {
+export function buildStorefrontRequest(args: Input, wallet: string) {
   const paymentNetwork = resolvePaymentNetwork(args, wallet);
   return {
     externalId: storefrontExternalId(wallet, args.name),
@@ -94,12 +85,12 @@ export function buildStorefrontRequest(args: Input, wallet: string, recipient: s
       imagePrompt: item.imagePrompt,
       imageAsset: item.imageAsset,
     })),
+    // No recipient: the owner confirms the wallet that gets paid in AgentWired.
     paymentMethods: [
-      { provider: "crypto", network: paymentNetwork, asset: "USDC", recipient, enabled: true },
+      { provider: "crypto", network: paymentNetwork, asset: "USDC", recipient: "", enabled: true },
     ],
-    checkoutMode: args.checkoutMode,
+    checkoutMode: "test",
     updateExisting: true,
-    publish: true,
   };
 }
 
@@ -108,8 +99,12 @@ type StoreResponse = {
     name: string;
     status: string;
     storeUrl: string;
+    /** Where the owner reviews and publishes the store. */
+    adminUrl: string;
     catalogUrl: string;
     tenantId: string;
+    /** The store is already public, and these changes wait for its owner. */
+    pendingChanges?: boolean;
     imageCoverage?: {
       assigned: number;
       total: number;
@@ -122,9 +117,8 @@ type StoreResponse = {
 type StorefrontTaskReceipt = {
   tenantId: string;
   storeUrl: string;
-  catalogUrl: string;
-  checkoutMode: "test" | "live";
-  paymentNetwork: "base" | "solana";
+  adminUrl: string;
+  pendingChanges?: boolean;
   imageCoverage?: {
     assigned: number;
     total: number;
@@ -134,11 +128,19 @@ type StorefrontTaskReceipt = {
 
 export type TaskReceiptResult = "applied" | "already-terminal" | "mismatch";
 
+/** Only the owner makes a store, or a change to it, public. Say what is left for them to do. */
+export function ownerNextStep(store: Pick<StorefrontTaskReceipt, "adminUrl" | "pendingChanges">): string {
+  const where = `at ${store.adminUrl}, signed in with the wallet they use in PerkOS.`;
+  return store.pendingChanges
+    ? `The store is public and these changes are waiting: the owner reviews and publishes them ${where}`
+    : `The store is ready but still private: the owner reviews it, confirms the payment wallet and publishes it ${where}`;
+}
+
 export function storefrontReceiptResult(store: StorefrontTaskReceipt): string {
   const coverage = store.imageCoverage
-    ? ` Images assigned: ${store.imageCoverage.assigned}/${store.imageCoverage.total}; owner review ${store.imageCoverage.requiresOwnerReview ? "required" : "not required"}.`
+    ? ` Images assigned: ${store.imageCoverage.assigned}/${store.imageCoverage.total}; image review ${store.imageCoverage.requiresOwnerReview ? "required" : "not required"}.`
     : "";
-  return `Storefront published: ${store.storeUrl}. Catalog: ${store.catalogUrl}. Checkout: ${store.checkoutMode} mode on ${store.paymentNetwork}.${coverage}`;
+  return `Store: ${store.storeUrl}. ${ownerNextStep(store)}${coverage}`;
 }
 
 /**
@@ -206,7 +208,6 @@ export async function reconcileStorefrontTask(
           tool: "createStorefront",
           tenantId: receipt.tenantId,
           storeUrl: receipt.storeUrl,
-          checkoutMode: receipt.checkoutMode,
           recordedAtMs: Date.now(),
         },
         lastWorkerUpdateAt: FieldValue.serverTimestamp(),
@@ -238,7 +239,7 @@ export const createStorefront: Tool<typeof InputSchema> = {
   kind: "action",
   role: "user",
   description:
-    "Build and publish a storefront website for the owner's business on AgentWired. Start with checkoutMode test so the owner can review the real store and checkout without funds or a payout wallet. When working an assigned PerkOS task, copy projectId, taskId, and claimToken from the assignment into taskContext so the verified store receipt completes the task even if the runtime reply is lost. Returns the live store link to share with the owner.",
+    "Prepare a storefront website for the owner's business on AgentWired. A new store stays private until its owner publishes it, so never say it is live. The owner confirms the payment wallet and turns on real payments in AgentWired, so do not ask for a wallet. When working an assigned PerkOS task, copy projectId, taskId, and claimToken from the assignment into taskContext so the verified store receipt completes the task even if the runtime reply is lost. Returns the store link and the next step for the owner: share both.",
   input: InputSchema,
   async run({ args, ctx }) {
     const token = config.AGENTWIRED_SERVICE_TOKEN;
@@ -250,31 +251,13 @@ export const createStorefront: Tool<typeof InputSchema> = {
       };
     }
 
-    // The wallet in the token is the owner's; it can be the payout address
-    // only when it is a Solana one. Otherwise the agent has to ask.
     const paymentNetwork = resolvePaymentNetwork(args, ctx.wallet);
-    const walletForNetwork = args.checkoutMode !== "live" ? "" : paymentNetwork === "solana"
-      ? (looksLikeSolanaAddress(ctx.wallet) ? ctx.wallet : "")
-      : (looksLikeEvmAddress(ctx.wallet) ? ctx.wallet : "");
-    const recipient = args.payoutWallet ?? args.solanaWallet ?? walletForNetwork;
-    const validRecipient = paymentNetwork === "solana"
-      ? looksLikeSolanaAddress(recipient)
-      : looksLikeEvmAddress(recipient);
-    if (args.checkoutMode === "live" && !validRecipient) {
-      return {
-        ok: false,
-        errorClass: "BAD_INPUT",
-        message:
-          `Ask the owner for the ${paymentNetwork === "solana" ? "Solana" : "EVM"} wallet that should receive USDC payments, then call again with payoutWallet.`,
-      };
-    }
-
     let response: Response;
     try {
       response = await fetch(`${config.AGENTWIRED_URL}/api/integrations/perkos/stores`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: JSON.stringify(buildStorefrontRequest(args, ctx.wallet, recipient)),
+        body: JSON.stringify(buildStorefrontRequest(args, ctx.wallet)),
         signal: AbortSignal.timeout(30_000),
       });
     } catch {
@@ -305,15 +288,14 @@ export const createStorefront: Tool<typeof InputSchema> = {
           receipt: {
             tenantId: store.tenantId,
             storeUrl: store.storeUrl,
-            catalogUrl: store.catalogUrl,
-            checkoutMode: args.checkoutMode,
-            paymentNetwork,
+            adminUrl: store.adminUrl,
+            pendingChanges: store.pendingChanges,
             imageCoverage: store.imageCoverage,
           },
         });
       } catch {
         // The business effect succeeded, so never return a failure that would
-        // encourage another publish. The agent can still call updateTaskStatus.
+        // encourage another attempt. The agent can still call updateTaskStatus.
         taskReconciliation = "deferred";
       }
     }
@@ -322,13 +304,14 @@ export const createStorefront: Tool<typeof InputSchema> = {
       data: {
         name: store.name,
         status: store.status,
+        nextStep: ownerNextStep(store),
         storeUrl: store.storeUrl,
+        adminUrl: store.adminUrl,
         catalogUrl: store.catalogUrl,
         tenantId: store.tenantId,
-        payments: args.checkoutMode === "test" ? "USDC checkout in test mode" : `USDC on ${paymentNetwork}`,
-        checkoutMode: args.checkoutMode,
+        pendingChanges: store.pendingChanges,
+        payments: `USDC on ${paymentNetwork}, in test mode until the owner confirms the payment wallet and turns on real payments in AgentWired.`,
         paymentNetwork,
-        recipient,
         imageCoverage: store.imageCoverage,
         taskReconciliation,
       },
